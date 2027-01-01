@@ -57,12 +57,11 @@ def gqa_video_attention(
         for i in range(k.shape[1]):
             heads = slice(i * group, (i + 1) * group)
             query = q[:n, heads]
-            key = k[:n, i : i + 1].expand_as(query)
-            value = v[:n, i : i + 1].expand_as(query)
-            # Only the packed input expands KV. F sampling retains the original
-            # frame stride even when the final frame ends in a partial block.
+            # Keep a single KV head until the planner chooses its layout.
             plan = ssa2_prepare(
-                torch.stack((query, key, value), dim=2), keep, frame_tokens=frame_tokens
+                (query, k[:n, i : i + 1], v[:n, i : i + 1]),
+                keep,
+                frame_tokens=frame_tokens,
             )
             selected, selected_lse, centering = _selected(plan)
             if i == 0:

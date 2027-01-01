@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SM103 SSA2 preprocessing for packed video QKV. See the parent package for the layout."""
+"""SM103 SSA2 preprocessing for packed video QKV or native 8Q/1KV groups."""
 
 import ctypes
 
@@ -21,6 +21,9 @@ def _reorder_kv64(
     X,
     XK,
     XV,
+    GQA: tl.constexpr,
+    QS: tl.constexpr,
+    KS: tl.constexpr,
     OQ,
     OK,
     SQ,
@@ -55,7 +58,10 @@ def _reorder_kv64(
     outrow = (h * NB + block) * 64 + i
     out = outrow[:, None] * 128 + d[None, :]
     qtok = tl.load(OQ + outrow).to(index_type)
-    qpos = ((qtok * H + h) * 3)[:, None] * 128 + d[None, :]
+    if GQA:
+        qpos = (qtok * QS + h * 128)[:, None] + d[None, :]
+    else:
+        qpos = ((qtok * H + h) * 3)[:, None] * 128 + d[None, :]
     qb = tl.load(X + qpos)
     tl.store(SQ + out, qb)
     q4 = tl.reshape(qb.to(tl.float32), (4, 16, 128))
@@ -65,22 +71,41 @@ def _reorder_kv64(
         qm16 * Scale,
     )
 
-    tok = tl.load(OK + outrow).to(index_type)
+    # A shared KV order still needs the original Q head for F sampling.
+    kh = 0 if GQA else h
+    tok = tl.load(OK + (kh * NB + block) * 64 + i).to(index_type)
     orig = tok // 16
-    pos = ((tok * H + h) * 3)[:, None] * 128 + d[None, :]
-    kb = tl.load(XK + pos + 128)
-    tl.store(SK + out, kb, cache_modifier=".cs")
-
+    if GQA:
+        pos = (tok * KS)[:, None] + d[None, :]
+        kb = tl.load(XK + pos)
+        vb = tl.load(XV + pos)
+    else:
+        pos = ((tok * H + h) * 3)[:, None] * 128 + d[None, :]
+        kb = tl.load(XK + pos + 128)
+        vb = tl.load(XV + pos + 256)
     k = kb.to(tl.float32)
+    v = vb.to(tl.float32)
     k4 = tl.reshape(k, (4, 16, 128))
     km16 = tl.sum(k4, axis=1) * 0.0625
-    tl.store(
-        ROUTE + KM_OFF + (h * C + block * 4 + lane[:, None]) * 128 + d[None, :], km16
-    )
     km = tl.sum(km16, axis=0) * 0.25
-    center_row = h * NBP + block
-    # Round the unscaled FP32 K64 mean to BF16; scale the FP32 QK dot below.
-    tl.store(TEMP + center_row * 128 + d, km)
+    vm = tl.sum(v, axis=0) * (1.0 / 64.0)
+    # Exactly one writer per KV head, including the padded K64 centers.
+    if (not GQA) or h == 0:
+        tl.store(SK + out, kb, cache_modifier=".cs")
+        tl.store(SV + out, vb, cache_modifier=".cs")
+        tl.store(
+            ROUTE + KM_OFF + (kh * C + block * 4 + lane[:, None]) * 128 + d[None, :],
+            km16,
+        )
+        center_row = kh * NBP + block
+        tl.store(TEMP + center_row * 128 + d, km)
+        tl.store(TEMP + VM_OFF + center_row * 128 + d, vm)
+        if PAD_CENTERS:
+            pad_block = NB + block
+            if pad_block < NBP:
+                pad_row = kh * NBP + pad_block
+                tl.store(TEMP + pad_row * 128 + d, 0.0)
+                tl.store(TEMP + VM_OFF + pad_row * 128 + d, 0.0)
 
     g = orig // 16
     s = g * 16
@@ -88,19 +113,7 @@ def _reorder_kv64(
     use = orig == chosen
     dst = ((h * COUNT + g) * 16 + tok % 16)[:, None] * 256 + d[None, :]
     tl.store(ROUTE + RES_OFF + dst, k - km[None, :], mask=use[:, None])
-
-    vb = tl.load(XV + pos + 256)
-    tl.store(SV + out, vb, cache_modifier=".cs")
-    v = vb.to(tl.float32)
-    vm = tl.sum(v, axis=0) * (1.0 / 64.0)
-    tl.store(TEMP + VM_OFF + center_row * 128 + d, vm)
     tl.store(ROUTE + RES_OFF + dst + 128, v - vm[None, :], mask=use[:, None])
-    if PAD_CENTERS:
-        pad_block = NB + block
-        if pad_block < NBP:
-            pad_row = h * NBP + pad_block
-            tl.store(TEMP + pad_row * 128 + d, 0.0)
-            tl.store(TEMP + VM_OFF + pad_row * 128 + d, 0.0)
     if USE_GDC:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -130,6 +143,7 @@ def _scores_cov(
     STORE_FULL_N: tl.constexpr,
     FULL_ROWS: tl.constexpr,
     TAIL_ROWS: tl.constexpr,
+    GQA: tl.constexpr,
     WIDE: tl.constexpr,
 ):
     if USE_GDC:
@@ -144,11 +158,12 @@ def _scores_cov(
         pn = score_pid - pm * PN
         on = pn * BN + tl.arange(0, BN)
         d = tl.arange(0, 128)
+        kh = 0 if GQA else h
         if FULL_N:
-            b = tl.load(ROUTE + KM_OFF + (h * C + on[:, None]) * 128 + d[None, :])
+            b = tl.load(ROUTE + KM_OFF + (kh * C + on[:, None]) * 128 + d[None, :])
         else:
             b = tl.load(
-                ROUTE + KM_OFF + (h * C + on[:, None]) * 128 + d[None, :],
+                ROUTE + KM_OFF + (kh * C + on[:, None]) * 128 + d[None, :],
                 on[:, None] < C,
                 0.0,
             )
@@ -1444,6 +1459,7 @@ def _q1_direct(
     WARP_SCAN: tl.constexpr,
     USE_GDC: tl.constexpr,
     FULL: tl.constexpr,
+    GQA: tl.constexpr,
     WIDE: tl.constexpr,
 ):
     if USE_GDC:
@@ -1452,6 +1468,7 @@ def _q1_direct(
     h = tl.program_id(1)
     if WIDE:
         h = h.to(tl.int64)
+    kh = 0 if GQA else h
     qi = tl.arange(0, BQ)
     qlocal = g * BQ + qi
     qvalid = qlocal < NB * 64
@@ -1474,7 +1491,7 @@ def _q1_direct(
             0, NBP, BK, warp_specialize=WARP_SCAN, disallow_acc_multi_buffer=True
         ):
             j = start + tl.arange(0, BK)
-            off = (h * NBP + j[:, None]) * 128 + d[None, :]
+            off = (kh * NBP + j[:, None]) * 128 + d[None, :]
             k = tl.load(TEMP + off)
             if FULL:
                 bb = tl.load(
@@ -1497,7 +1514,7 @@ def _q1_direct(
     elif WARP_SCAN:
         for start in tl.range(0, NBP, BK, warp_specialize=True):
             j = start + tl.arange(0, BK)
-            off = (h * NBP + j[:, None]) * 128 + d[None, :]
+            off = (kh * NBP + j[:, None]) * 128 + d[None, :]
             k = tl.load(TEMP + off)
             if FULL:
                 bb = tl.load(
@@ -1520,7 +1537,7 @@ def _q1_direct(
     else:
         for start in range(0, NBP, BK):
             j = start + tl.arange(0, BK)
-            off = (h * NBP + j[:, None]) * 128 + d[None, :]
+            off = (kh * NBP + j[:, None]) * 128 + d[None, :]
             k = tl.load(TEMP + off)
             if FULL:
                 bb = tl.load(
@@ -1752,7 +1769,47 @@ def _q1_compact_persist(
 
 
 @triton.jit
-def _samp(X, S, H, STEP, NS, NSP, BS: tl.constexpr, WIDE: tl.constexpr):
+def _load_qk(
+    X,
+    K,
+    s,
+    head,
+    part,
+    d,
+    valid,
+    H,
+    GQA: tl.constexpr,
+    QS: tl.constexpr,
+    KS: tl.constexpr,
+):
+    if GQA:
+        if part == 0:
+            x = tl.load(
+                X + (s * QS + head * 128)[:, None] + d[None, :], valid[:, None], 0.0
+            )
+        else:
+            x = tl.load(K + (s * KS)[:, None] + d[None, :], valid[:, None], 0.0)
+    else:
+        src = ((s * H + head) * 3 + part) * 128
+        x = tl.load(X + src[:, None] + d[None, :], valid[:, None], 0.0)
+    return x
+
+
+@triton.jit
+def _samp(
+    X,
+    K,
+    S,
+    H,
+    STEP,
+    NS,
+    NSP,
+    BS: tl.constexpr,
+    WIDE: tl.constexpr,
+    GQA: tl.constexpr,
+    QS: tl.constexpr,
+    KS: tl.constexpr,
+):
     pid = tl.program_id(0)
     g = tl.program_id(1)
     if WIDE:
@@ -1765,8 +1822,7 @@ def _samp(X, S, H, STEP, NS, NSP, BS: tl.constexpr, WIDE: tl.constexpr):
     valid = s < NS
     store = s < NSP
     d = tl.arange(0, 128)
-    src = (((s * STEP) * H + head) * 3 + part) * 128
-    val = tl.load(X + src[:, None] + d[None, :], valid[:, None], 0.0)
+    val = _load_qk(X, K, s * STEP, head, part, d, valid, H, GQA, QS, KS)
     tl.store(S + (g * NSP + s)[:, None] * 128 + d[None, :], val, store[:, None])
 
 
@@ -2611,6 +2667,10 @@ def _axes_project_persistent(
 def _project_axes_persistent(
     Axes,
     X,
+    K,
+    GQA: tl.constexpr,
+    QS: tl.constexpr,
+    KS: tl.constexpr,
     P,
     H: tl.constexpr,
     N: tl.constexpr,
@@ -2638,12 +2698,8 @@ def _project_axes_persistent(
         s = block * B + tl.arange(0, B)
         if WIDE:
             s = s.to(tl.int64)
-        src = ((s * H + head) * 3 + part) * 128
-        if FULL:
-            x = tl.load(X + src[:, None] + d[None, :])
-        else:
-            valid = s < N
-            x = tl.load(X + src[:, None] + d[None, :], valid[:, None], 0.0)
+        valid = s < N
+        x = _load_qk(X, K, s, head, part, d, valid, H, GQA, QS, KS)
         proj = tl.dot(x, axis16).to(tl.bfloat16).to(tl.float32)
         if FULL:
             tl.store(
@@ -2699,7 +2755,8 @@ class Runner:
     """Keep compiled launches and scratch state local to one device."""
 
     def __init__(self):
-        self._solver = BatchedEigh()
+        # Native GQA adds a shared K fit to the eight per-head Q fits.
+        self._solver = BatchedEigh(graph_batches=(8, 9))
         self._LAUNCH = {}
         self._PLAN = {}
         self._SMCOUNT = {}
@@ -2793,8 +2850,16 @@ class Runner:
         missed,
         lse,
         frame_tokens,
+        k=None,
+        v=None,
     ):
         n, h = qkv.shape[:2]
+        gqa = k is not None
+        kv_heads = 1 if gqa else h
+        planes = h + kv_heads
+        qs, ks = (qkv.stride(0), k.stride(0)) if gqa else (0, 0)
+        if not gqa:
+            k = v = qkv
         dev = qkv.get_device()
         stream = self._current_stream(dev)
         sm_count = self._SMCOUNT.get(dev)
@@ -2804,7 +2869,7 @@ class Runner:
             ).multi_processor_count
             self._SMCOUNT[dev] = sm_count
         fit_sms = self._fit_sm_count(stream) if n > 4096 and h < 8 else sm_count
-        launch_key = (n, h, frame_tokens, sm_count, fit_sms)
+        launch_key = (n, h, frame_tokens, sm_count, fit_sms, gqa, qs, ks)
         plan = self._PLAN.get(launch_key)
         if plan is None:
             cb, c, h2 = n // 64, n // 16, 2 * h
@@ -2832,7 +2897,7 @@ class Runner:
             # one 64-float slot per fit step so the two steps never alias.
             chol_off = flag_off + 128 * h
             fit_elems = chol_off + 128 * h * fit_p
-            center_elems = 2 * h * cbp * 128
+            center_elems = 2 * kv_heads * cbp * 128
             score_off = center_elems // 2
             score_elems = h * cb * cbp
             score_pad = ((score_elems + 63) // 64) * 64
@@ -2845,8 +2910,8 @@ class Runner:
             route_start = h2 * c * 2
             km_off = route_start + h * c * 128
             count = (c + 15) // 16
-            res_start = route_start + 2 * h * c * 128
-            vm_off = h * cbp * 128
+            res_start = km_off + kv_heads * c * 128
+            vm_off = kv_heads * cbp * 128
             score_pm = triton.cdiv(
                 c,
                 128
@@ -2998,7 +3063,7 @@ class Runner:
 
         # Both the packed input and the largest scratch plane must fit int32.
         # Small inputs retain the original int32 instructions in every kernel.
-        wide = max(n * h * 384, workspace_elems) >= 2**31
+        wide = max(n * h * 384, n * qs, n * ks, workspace_elems) >= 2**31
         workspace = qkv.new_empty(workspace_elems)
         temp32 = workspace.view(torch.float32)
         scratch = temp32
@@ -3011,22 +3076,29 @@ class Runner:
         if exact_fit:
             # Correctness-only exact-fit shapes still need fully initialized
             # library destinations for sanitizer coverage.
-            samples = qkv.new_zeros((h2, ns, 128))
+            samples = qkv.new_zeros((planes, ns, 128))
             self._lk(
                 _samp,
                 (launch_key, 0, "exact_samples"),
-                (triton.cdiv(ns, 128), h2),
-                (qkv, samples, h, step, ns, ns, 128, wide),
+                (triton.cdiv(ns, 128), planes),
+                (qkv, k, samples, h, step, ns, ns, 128, wide, gqa, qs, ks),
                 4,
                 stream=stream,
             )
-            moment = torch.zeros((h2, 128, 128), device=qkv.device, dtype=torch.float32)
+            moment = torch.zeros(
+                (planes, 128, 128), device=qkv.device, dtype=torch.float32
+            )
             torch.bmm(
                 samples.transpose(1, 2), samples, out_dtype=torch.float32, out=moment
             )
             moment.mul_(inv_ns)
-            mq, mk = moment.chunk(2, 0)
-            u = basis.expand(h, -1, -1)
+            mq, mk = moment[:h], moment[h:]
+            if gqa:
+                # Preserve each query fit. A ninth fit uses the mean Q second
+                # moment to produce a single K order for the entire group.
+                mq = torch.cat((mq, mq.mean(0, keepdim=True)))
+                mk = mk.expand(planes, -1, -1)
+            u = basis.expand(mq.shape[0], -1, -1)
             eye = torch.eye(8, device=qkv.device, dtype=torch.float32)
             for _ in range(2):
                 z = mk @ (mq @ u)
@@ -3049,15 +3121,21 @@ class Runner:
             u, vfit = u @ rot, vfit @ rot
             pivot = u.gather(1, u.abs().argmax(dim=1, keepdim=True))
             sign = torch.where(pivot < 0, -1.0, 1.0)
-            axes = torch.cat((u * sign, vfit * sign), 0).bfloat16()
-            sq.view(-1)[axes_off : axes_off + h2 * 1024].view(h2, 128, 8).copy_(axes)
+            axes = torch.cat(
+                (u[:h] * sign[:h], vfit[-kv_heads:] * sign[-kv_heads:]), 0
+            ).bfloat16()
+            sq.view(-1)[axes_off : axes_off + axes.numel()].view_as(axes).copy_(axes)
             self._lk(
                 _project_axes_persistent,
                 (launch_key, 3, "exact_axes", pcta, project_full, project_gdc),
-                (h2, pcta),
+                (planes, pcta),
                 (
                     sq,
                     qkv,
+                    k,
+                    gqa,
+                    qs,
+                    ks,
                     sq,
                     h,
                     n,
@@ -3163,7 +3241,7 @@ class Runner:
         self._lk(
             _project_stats,
             (launch_key, 4, "stats", stats_full, stats_warps, project_gdc),
-            (h2, 8),
+            (planes, 8),
             (
                 sq,
                 temp32,
@@ -3188,7 +3266,7 @@ class Runner:
         self._lk(
             _code_window,
             (launch_key, 5, "window", window_warps, window_full),
-            (window_grid, h2),
+            (window_grid, planes),
             (sq, temp32, iq, ik, lse, n, h, var_off, 512, front_gdc, window_full, wide),
             window_warps,
             enable_fp_fusion=False,
@@ -3209,8 +3287,11 @@ class Runner:
             (h * cb,),
             (
                 qkv,
-                qkv,
-                qkv,
+                k,
+                v,
+                gqa,
+                qs,
+                ks,
                 oq,
                 ok,
                 sq,
@@ -3315,6 +3396,7 @@ class Runner:
                 score_store_full_n,
                 cov_full_rows,
                 cov_tail_rows,
+                gqa,
                 wide,
             ),
             4 if cb <= 160 else 8,
@@ -3668,6 +3750,7 @@ class Runner:
                         warp_scan,
                         True,
                         cb * 64 % BQ == 0,
+                        gqa,
                         wide,
                     ),
                     8,
