@@ -7,7 +7,8 @@ import torch
 
 
 class BatchedEigh:
-    def __init__(self):
+    def __init__(self, *, graph_batches=(8,)):
+        self._graph_batches = graph_batches
         self._CS = None
         self._CS_SIZE = {}
 
@@ -113,7 +114,7 @@ class BatchedEigh:
     def eigenvectors(self, gram, *, out=None):
         h = gram.shape[0]
         if not torch.cuda.is_current_stream_capturing():
-            if h == 8 and h not in self._CS_SIZE and self.available():
+            if h in self._graph_batches and h not in self._CS_SIZE and self.available():
                 self.workspace_bytes(h, gram.data_ptr())
             if out is None:
                 return torch.linalg.eigh(gram).eigenvectors

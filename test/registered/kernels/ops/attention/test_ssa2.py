@@ -87,6 +87,29 @@ class TestSSA2(CustomTestCase):
         for actual, ref in zip(cached[:6], plan[:6]):
             torch.testing.assert_close(actual, ref, atol=0, rtol=0)
 
+    def test_sm103_shared_kv(self):
+        """Equal query second moments must reproduce packed per-head routing."""
+        if torch.cuda.get_device_capability() != (10, 3):
+            self.skipTest("Requires SM103 native GQA")
+        n = 63 * 3600 // 64 * 64
+        x = torch.randn(
+            (n, 10, 128), device="cuda", dtype=torch.bfloat16, generator=self.generator
+        )
+        q, k, v = x.split((8, 1, 1), dim=1)
+        # Independent signs give the same Q second moment but different
+        # attention scores. F sampling still depends on the query head.
+        q[..., 1:].zero_()
+        q[..., 0].sign_()
+        q[..., 0].masked_fill_(q[..., 0] == 0, 1)
+        plan = ssa2_prepare((q, k, v), 709, frame_tokens=3600)
+        packed = torch.stack((q, k.expand_as(q), v.expand_as(q)), dim=2)
+        ref = ssa2_prepare(packed, 709, frame_tokens=3600)
+        self.assertEqual(plan.k.shape[0], 1)
+        self.assertEqual(plan.v.shape[0], 1)
+        self.assertEqual(plan.k_order.shape[0], 1)
+        for actual, expected in zip(plan, ref):
+            self.assertTrue(torch.equal(actual.expand_as(expected), expected))
+
     def test_partial_window_above_4096_blocks(self):
         # Equal keys keep original token order even in the last 64-token
         # window. The selector must allow a 4097th key block.

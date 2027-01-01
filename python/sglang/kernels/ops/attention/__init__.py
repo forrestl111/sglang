@@ -706,8 +706,13 @@ register_op(
 )
 
 
-def ssa2_prepare(qkv: torch.Tensor, keep: int, *, frame_tokens: int | None = None):
-    """Build the windowed SSA2 routing plan and omitted-block contribution."""
+def ssa2_prepare(
+    qkv: torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    keep: int,
+    *,
+    frame_tokens: int | None = None,
+):
+    """Plan SSA2 for packed QKV or a single unpacked 8Q/1KV group."""
     return get_kernel("attention.ssa2_prepare", KernelBackend.KDA)(
         qkv, keep, frame_tokens=frame_tokens
     )
